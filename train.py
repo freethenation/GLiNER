@@ -14,7 +14,7 @@ import json
 
 # train function
 def train(model, optimizer, train_data, num_steps=1000, eval_every=100, log_dir="logs", warmup_ratio=0.1,
-          train_batch_size=8, device='cuda'):
+          train_batch_size=8, device='cuda', diag=None):
     model.train()
 
     # initialize data loaders
@@ -48,14 +48,20 @@ def train(model, optimizer, train_data, num_steps=1000, eval_every=100, log_dir=
 
         try:
             loss = model(x)  # Forward pass
-        except:
+        except Exception as e:
+            if diag is not None:
+                diag.on_skip(step, "exception", e)
             continue
 
         # check if loss is nan
         if torch.isnan(loss):
+            if diag is not None:
+                diag.on_skip(step, "nan")
             continue
 
         loss.backward()  # Compute gradients
+        if diag is not None:
+            diag.on_backward(step, model, optimizer, x, loss)
         optimizer.step()  # Update parameters
         scheduler.step()  # Update learning rate schedule
         optimizer.zero_grad()  # Reset gradients
@@ -65,6 +71,8 @@ def train(model, optimizer, train_data, num_steps=1000, eval_every=100, log_dir=
         if (step + 1) % eval_every == 0:
             current_path = os.path.join(log_dir, f'model_{step + 1}')
             model.save_pretrained(current_path)
+            if diag is not None:
+                diag.on_eval(step + 1, model, current_path)
             #val_data_dir =  "/gpfswork/rech/ohy/upa43yu/NER_datasets" # can be obtained from "https://drive.google.com/file/d/1T-5IbocGka35I7X3CE6yKe5N_Xg2lVKT/view"
             #get_for_all_path(model, step, log_dir, val_data_dir)  # you can remove this comment if you want to evaluate the model
 
@@ -89,6 +97,11 @@ if __name__ == "__main__":
     config = load_config_as_namespace(args.config)
 
     config.log_dir = args.log_dir
+
+    if getattr(config, "seed", None) is not None:
+        import random
+        random.seed(config.seed)
+        torch.manual_seed(config.seed)
 
     try:
         with open(config.train_data, 'r') as f:
@@ -119,6 +132,13 @@ if __name__ == "__main__":
 
     device = 'cuda' if torch.cuda.is_available() else 'cpu'
 
+    diag = None
+    if getattr(config, "diagnostics", None):
+        import sys
+        sys.path.insert(0, config.diagnostics)
+        from diagnostics import Diagnostics
+        diag = Diagnostics(config, model)
+
     train(model, optimizer, data, num_steps=config.num_steps, eval_every=config.eval_every,
           log_dir=config.log_dir, warmup_ratio=config.warmup_ratio, train_batch_size=config.train_batch_size,
-          device=device)
+          device=device, diag=diag)
