@@ -36,7 +36,8 @@ class GLiNER(InstructBase, PyTorchModelHubMixin):
         # usually a pretrained bidirectional transformer, returns first subtoken representation
         self.token_rep_layer = TokenRepLayer(model_name=config.model_name, fine_tune=config.fine_tune,
                                              subtoken_pooling=config.subtoken_pooling, hidden_size=config.hidden_size,
-                                             add_tokens=[self.entity_token, self.sep_token])
+                                             add_tokens=[self.entity_token, self.sep_token],
+                                             apply_final_norm=getattr(config, "apply_final_norm", False))
 
         # hierarchical representation of tokens (zaratiana et al, 2022)
         # https://arxiv.org/pdf/2203.14710.pdf
