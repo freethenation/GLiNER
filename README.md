@@ -2,6 +2,19 @@
 
 Trains a GLiNER named-entity model from the output of `gliner_make_data`.
 
+This is a working fork of the original [GLiNER repo](https://github.com/urchade/GLiNER) (v2-era training code):
+
+- **ModernBERT training works.** The dependencies are pinned to versions that support a ModernBERT encoder (transformers 4.57, flash-attn).
+- **Simplified.** Only the code that training uses is kept: one train script, one config, and the model code.
+- **Verified.** A ModernBERT-base model trained with this repo matches the released
+  [`urchade/gliner_medium-v2`](https://huggingface.co/urchade/gliner_medium-v2) on CoNLL 2003 and CrossNER.
+  F1 scores are the mean of 3 seeds, sentence only:
+
+  | Benchmark | This repo | Released |
+  |---|---|---|
+  | CoNLL 2003 | 56.6 | 58.1 |
+  | CrossNER | 59.7 | 58.0 |
+
 ```
 gliner_make_data/out/gliner_train.json
         │
