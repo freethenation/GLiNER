@@ -1,8 +1,6 @@
 import argparse
 import json
 from pathlib import Path
-import re
-from typing import Dict, Optional, Union
 import torch
 import torch.nn.functional as F
 import yaml
@@ -11,23 +9,18 @@ from gliner.modules.base import InstructBase
 from gliner.modules.evaluator import Evaluator, greedy_search
 from gliner.modules.span_rep import SpanRepLayer
 from gliner.modules.token_rep import TokenRepLayer
-from gliner.modules.token_splitter import WhitespaceTokenSplitter, MecabKoTokenSplitter
+from gliner.modules.token_splitter import WhitespaceTokenSplitter
 from torch import nn
 from torch.nn.utils.rnn import pad_sequence
-from huggingface_hub import PyTorchModelHubMixin, hf_hub_download
 
 
-
-class GLiNER(InstructBase, PyTorchModelHubMixin):
+class GLiNER(InstructBase):
     def __init__(self, config):
         super().__init__(config)
 
         self.config = config
 
-        if "token_splitter" not in self.config:
-            self.token_splitter = WhitespaceTokenSplitter()
-        elif self.config.token_splitter == "mecab-ko":
-            self.token_splitter = MecabKoTokenSplitter()
+        self.token_splitter = WhitespaceTokenSplitter()
 
         # [ENT] token
         self.entity_token = "<<ENT>>"
@@ -36,8 +29,7 @@ class GLiNER(InstructBase, PyTorchModelHubMixin):
         # usually a pretrained bidirectional transformer, returns first subtoken representation
         self.token_rep_layer = TokenRepLayer(model_name=config.model_name, fine_tune=config.fine_tune,
                                              subtoken_pooling=config.subtoken_pooling, hidden_size=config.hidden_size,
-                                             add_tokens=[self.entity_token, self.sep_token],
-                                             apply_final_norm=getattr(config, "apply_final_norm", False))
+                                             add_tokens=[self.entity_token, self.sep_token])
 
         # hierarchical representation of tokens (zaratiana et al, 2022)
         # https://arxiv.org/pdf/2203.14710.pdf
@@ -65,33 +57,6 @@ class GLiNER(InstructBase, PyTorchModelHubMixin):
             nn.ReLU(),
             nn.Linear(config.hidden_size * 4, config.hidden_size)
         )
-
-    def get_optimizer(self, lr_encoder, lr_others, freeze_token_rep=False):
-        """
-        Parameters:
-        - lr_encoder: Learning rate for the encoder layer.
-        - lr_others: Learning rate for all other layers.
-        - freeze_token_rep: whether the token representation layer should be frozen.
-        """
-        param_groups = [
-            # encoder
-            {"params": self.rnn.parameters(), "lr": lr_others},
-            # projection layers
-            {"params": self.span_rep_layer.parameters(), "lr": lr_others},
-            {"params": self.prompt_rep_layer.parameters(), "lr": lr_others},
-        ]
-
-        if not freeze_token_rep:
-            # If token_rep_layer should not be frozen, add it to the optimizer with its learning rate
-            param_groups.append({"params": self.token_rep_layer.parameters(), "lr": lr_encoder})
-        else:
-            # If token_rep_layer should be frozen, explicitly set requires_grad to False for its parameters
-            for param in self.token_rep_layer.parameters():
-                param.requires_grad = False
-
-        optimizer = torch.optim.AdamW(param_groups)
-
-        return optimizer
 
     def compute_score_train(self, x):
         span_idx = x["span_idx"] * x["span_mask"].unsqueeze(-1)
@@ -342,132 +307,18 @@ class GLiNER(InstructBase, PyTorchModelHubMixin):
         return out, f1
 
     @classmethod
-    def _from_pretrained(
-        cls,
-        *,
-        model_id: str,
-        revision: Optional[str],
-        cache_dir: Optional[Union[str, Path]],
-        force_download: bool,
-        proxies: Optional[Dict],
-        resume_download: bool,
-        local_files_only: bool,
-        token: Union[str, bool, None],
-        map_location: str = "cpu",
-        strict: bool = False,
-        **model_kwargs,
-    ):
-        # 1. Backwards compatibility: Use "gliner_base.pt" and "gliner_multi.pt" with all data
-        filenames = ["gliner_base.pt", "gliner_multi.pt"]
-        for filename in filenames:
-            model_file = Path(model_id) / filename
-            if not model_file.exists():
-                try:
-                    model_file = hf_hub_download(
-                        repo_id=model_id,
-                        filename=filename,
-                        revision=revision,
-                        cache_dir=cache_dir,
-                        force_download=force_download,
-                        proxies=proxies,
-                        resume_download=resume_download,
-                        token=token,
-                        local_files_only=local_files_only,
-                    )
-                except Exception:
-                    continue
-            dict_load = torch.load(model_file, map_location=torch.device(map_location))
-            config = dict_load["config"]
-            state_dict = dict_load["model_weights"]
-            config.model_name = "microsoft/deberta-v3-base" if filename == "gliner_base.pt" else "microsoft/mdeberta-v3-base"
-            model = cls(config)
-            model.load_state_dict(state_dict, strict=strict)
-            # Required to update flair's internals as well:
-            model.to(map_location)
-            return model
+    def from_pretrained(cls, path, map_location="cpu"):
+        """Load a checkpoint directory written by save_pretrained."""
+        model = cls(load_config_as_namespace(Path(path) / "gliner_config.json"))
+        state_dict = torch.load(Path(path) / "pytorch_model.bin", map_location=torch.device(map_location))
+        model.load_state_dict(state_dict, assign=True)
+        return model.to(map_location)
 
-        # 2. Newer format: Use "pytorch_model.bin" and "gliner_config.json"
-        model_file = Path(model_id) / "pytorch_model.bin"
-        if not model_file.exists():
-            model_file = hf_hub_download(
-                repo_id=model_id,
-                filename="pytorch_model.bin",
-                revision=revision,
-                cache_dir=cache_dir,
-                force_download=force_download,
-                proxies=proxies,
-                resume_download=resume_download,
-                token=token,
-                local_files_only=local_files_only,
-            )
-        config_file = Path(model_id) / "gliner_config.json"
-        if not config_file.exists():
-            config_file = hf_hub_download(
-                repo_id=model_id,
-                filename="gliner_config.json",
-                revision=revision,
-                cache_dir=cache_dir,
-                force_download=force_download,
-                proxies=proxies,
-                resume_download=resume_download,
-                token=token,
-                local_files_only=local_files_only,
-            )
-        config = load_config_as_namespace(config_file)
-        model = cls(config)
-        state_dict = torch.load(model_file, map_location=torch.device(map_location))
-        model.load_state_dict(state_dict, strict=strict, assign=True)
-        model.to(map_location)
-        return model
-
-    def save_pretrained(
-        self,
-        save_directory: Union[str, Path],
-        *,
-        config: Optional[Union[dict, "DataclassInstance"]] = None,
-        repo_id: Optional[str] = None,
-        push_to_hub: bool = False,
-        **push_to_hub_kwargs,
-    ) -> Optional[str]:
-        """
-        Save weights in local directory.
-
-        Args:
-            save_directory (`str` or `Path`):
-                Path to directory in which the model weights and configuration will be saved.
-            config (`dict` or `DataclassInstance`, *optional*):
-                Model configuration specified as a key/value dictionary or a dataclass instance.
-            push_to_hub (`bool`, *optional*, defaults to `False`):
-                Whether or not to push your model to the Huggingface Hub after saving it.
-            repo_id (`str`, *optional*):
-                ID of your repository on the Hub. Used only if `push_to_hub=True`. Will default to the folder name if
-                not provided.
-            kwargs:
-                Additional key word arguments passed along to the [`~ModelHubMixin.push_to_hub`] method.
-        """
+    def save_pretrained(self, save_directory):
         save_directory = Path(save_directory)
         save_directory.mkdir(parents=True, exist_ok=True)
-
-        # save model weights/files
         torch.save(self.state_dict(), save_directory / "pytorch_model.bin")
-
-        # save config (if provided)
-        if config is None:
-            config = self.config
-        if config is not None:
-            if isinstance(config, argparse.Namespace):
-                config = vars(config)
-            (save_directory / "gliner_config.json").write_text(json.dumps(config, indent=2))
-
-        # push to the Hub if required
-        if push_to_hub:
-            kwargs = push_to_hub_kwargs.copy()  # soft-copy to avoid mutating input
-            if config is not None:  # kwarg for `push_to_hub`
-                kwargs["config"] = config
-            if repo_id is None:
-                repo_id = save_directory.name  # Defaults to `save_directory` name
-            return self.push_to_hub(repo_id=repo_id, **kwargs)
-        return None
+        (save_directory / "gliner_config.json").write_text(json.dumps(vars(self.config), indent=2))
 
     def to(self, device):
         super().to(device)

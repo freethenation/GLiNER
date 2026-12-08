@@ -1,5 +1,3 @@
-import torch
-import torch.nn.functional as F
 from torch import nn
 from torch.nn.utils.rnn import pack_padded_sequence, pad_packed_sequence
 
@@ -14,13 +12,13 @@ class LstmSeq2SeqEncoder(nn.Module):
                             bidirectional=bidirectional,
                             batch_first=True)
 
-    def forward(self, x, mask, hidden=None):
+    def forward(self, x, mask):
         # Packing the input sequence
         lengths = mask.sum(dim=1).cpu()
         packed_x = pack_padded_sequence(x, lengths, batch_first=True, enforce_sorted=False)
 
         # Passing packed sequence through LSTM
-        packed_output, hidden = self.lstm(packed_x, hidden)
+        packed_output, hidden = self.lstm(packed_x)
 
         # Unpacking the output sequence
         output, _ = pad_packed_sequence(packed_output, batch_first=True)

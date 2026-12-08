@@ -1,144 +1,80 @@
+"""Train GLiNER from scratch on a JSON list of {"tokenized_text", "ner"} examples.
+
+    uv run python train.py --data ../gliner_make_data/out/gliner_train.json --out runs/s0 [--seed 1]
+"""
 import argparse
+import json
 import os
+import random
+import sys
+
+# Label order in the batch builder iterates over sets of strings, so it depends on Python's hash seed.
+# Python reads PYTHONHASHSEED only at startup: re-run ourselves with it fixed.
+if os.environ.get("PYTHONHASHSEED") != "0":
+    os.environ["PYTHONHASHSEED"] = "0"
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 import torch
 from tqdm import tqdm
 from transformers import get_cosine_schedule_with_warmup
 
-# from model_nested import NerFilteredSemiCRF
 from gliner import GLiNER
-from gliner.modules.run_evaluation import sample_train_data
 from gliner.model import load_config_as_namespace
-import json
 
+p = argparse.ArgumentParser()
+p.add_argument("--config", default="config.yaml")
+p.add_argument("--data", required=True)
+p.add_argument("--out", required=True)
+p.add_argument("--seed", type=int, help="overrides the config's seed")
+args = p.parse_args()
+if os.path.exists(args.out):
+    sys.exit(f"{args.out} already exists")
 
-# train function
-def train(model, optimizer, train_data, num_steps=1000, eval_every=100, log_dir="logs", warmup_ratio=0.1,
-          train_batch_size=8, device='cuda', diag=None):
-    model.train()
+config = load_config_as_namespace(args.config)
+if args.seed is not None:
+    config.seed = args.seed
+config.log_dir = args.out
+random.seed(config.seed)
+torch.manual_seed(config.seed)
 
-    # initialize data loaders
-    train_loader = model.create_dataloader(train_data, batch_size=train_batch_size, shuffle=True)
+data = json.load(open(args.data))
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = GLiNER(config).to(device)
+optimizer = torch.optim.AdamW([
+    {"params": model.token_rep_layer.parameters(), "lr": float(config.lr_encoder)},  # encoder
+    {"params": model.rnn.parameters(), "lr": float(config.lr_others)},
+    {"params": model.span_rep_layer.parameters(), "lr": float(config.lr_others)},
+    {"params": model.prompt_rep_layer.parameters(), "lr": float(config.lr_others)},
+])
+warmup = int(config.warmup_ratio) if config.warmup_ratio >= 1 else int(config.num_steps * config.warmup_ratio)
+scheduler = get_cosine_schedule_with_warmup(optimizer, warmup, config.num_steps)
 
-    pbar = tqdm(range(num_steps))
-
-    if warmup_ratio < 1:
-        num_warmup_steps = int(num_steps * warmup_ratio)
-    else:
-        num_warmup_steps = int(warmup_ratio)
-
-    scheduler = get_cosine_schedule_with_warmup(
-        optimizer,
-        num_warmup_steps=num_warmup_steps,
-        num_training_steps=num_steps
-    )
-
-    iter_train_loader = iter(train_loader)
-
-    for step in pbar:
-        try:
-            x = next(iter_train_loader)
-        except StopIteration:
-            iter_train_loader = iter(train_loader)
-            x = next(iter_train_loader)
-
-        for k, v in x.items():
-            if isinstance(v, torch.Tensor):
-                x[k] = v.to(device)
-
-        try:
-            loss = model(x)  # Forward pass
-        except Exception as e:
-            if diag is not None:
-                diag.on_skip(step, "exception", e)
-            continue
-
-        # check if loss is nan
-        if torch.isnan(loss):
-            if diag is not None:
-                diag.on_skip(step, "nan")
-            continue
-
-        loss.backward()  # Compute gradients
-        if diag is not None:
-            diag.on_backward(step, model, optimizer, x, loss)
-        optimizer.step()  # Update parameters
-        scheduler.step()  # Update learning rate schedule
-        optimizer.zero_grad()  # Reset gradients
-
-        description = f"step: {step} | epoch: {step // len(train_loader)} | loss: {loss.item():.2f}"
-
-        if (step + 1) % eval_every == 0:
-            current_path = os.path.join(log_dir, f'model_{step + 1}')
-            model.save_pretrained(current_path)
-            if diag is not None:
-                diag.on_eval(step + 1, model, current_path)
-            #val_data_dir =  "/gpfswork/rech/ohy/upa43yu/NER_datasets" # can be obtained from "https://drive.google.com/file/d/1T-5IbocGka35I7X3CE6yKe5N_Xg2lVKT/view"
-            #get_for_all_path(model, step, log_dir, val_data_dir)  # you can remove this comment if you want to evaluate the model
-
-            model.train()
-
-        pbar.set_description(description)
-
-
-def create_parser():
-    parser = argparse.ArgumentParser(description="Span-based NER")
-    parser.add_argument("--config", type=str, default="config.yaml", help="Path to config file")
-    parser.add_argument('--log_dir', type=str, default='logs', help='Path to the log directory')
-    return parser
-
-
-if __name__ == "__main__":
-    # parse args
-    parser = create_parser()
-    args = parser.parse_args()
-
-    # load config
-    config = load_config_as_namespace(args.config)
-
-    config.log_dir = args.log_dir
-
-    if getattr(config, "seed", None) is not None:
-        import random
-        random.seed(config.seed)
-        torch.manual_seed(config.seed)
+model.train()
+loader = model.create_dataloader(data, batch_size=config.train_batch_size, shuffle=True)
+batches = iter(loader)
+pbar = tqdm(range(config.num_steps))
+for step in pbar:
+    try:
+        x = next(batches)
+    except StopIteration:  # next epoch
+        batches = iter(loader)
+        x = next(batches)
+    x = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in x.items()}
 
     try:
-        with open(config.train_data, 'r') as f:
-            data = json.load(f)
-    except:
-        data = sample_train_data(config.train_data, 10000)
+        loss = model(x)
+    except Exception as e:  # skip a bad batch
+        print(f"step {step}: skipped ({e})", file=sys.stderr)
+        continue
+    if torch.isnan(loss):
+        continue
 
-    if config.prev_path != "none":
-        model = GLiNER.from_pretrained(config.prev_path)
-        model.config = config
-    else:
-        model = GLiNER(config)
+    loss.backward()
+    optimizer.step()
+    scheduler.step()
+    optimizer.zero_grad()
+    pbar.set_description(f"step: {step} | epoch: {step // len(loader)} | loss: {loss.item():.2f}")
 
-    if torch.cuda.is_available():
-        model = model.to('cuda')
-
-    lr_encoder = float(config.lr_encoder)
-    lr_others = float(config.lr_others)
-
-    optimizer = torch.optim.AdamW([
-        # encoder
-        {'params': model.token_rep_layer.parameters(), 'lr': lr_encoder},
-        {'params': model.rnn.parameters(), 'lr': lr_others},
-        # projection layers
-        {'params': model.span_rep_layer.parameters(), 'lr': lr_others},
-        {'params': model.prompt_rep_layer.parameters(), 'lr': lr_others},
-    ])
-
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-
-    diag = None
-    if getattr(config, "diagnostics", None):
-        import sys
-        sys.path.insert(0, config.diagnostics)
-        from diagnostics import Diagnostics
-        diag = Diagnostics(config, model)
-
-    train(model, optimizer, data, num_steps=config.num_steps, eval_every=config.eval_every,
-          log_dir=config.log_dir, warmup_ratio=config.warmup_ratio, train_batch_size=config.train_batch_size,
-          device=device, diag=diag)
+    if (step + 1) % config.eval_every == 0:
+        model.save_pretrained(os.path.join(args.out, f"model_{step + 1}"))
+        model.train()
